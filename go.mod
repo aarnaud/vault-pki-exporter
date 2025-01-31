@@ -7,6 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/hashicorp/vault-plugin-auth-jwt v0.27.4
 	github.com/hashicorp/vault/api v1.23.0
+	github.com/hashicorp/vault/api/auth/approle v0.12.0
 	github.com/hashicorp/vault/api/auth/kubernetes v0.12.0
 	github.com/influxdata/influxdb1-client v0.0.0-20220302092344-a9ab5670611c
 	github.com/mitchellh/mapstructure v1.5.1-0.20231216201459-8508981c8b6c
