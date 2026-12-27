@@ -135,7 +135,7 @@ func entrypoint() {
 	pkiMon := vaultMon.PKIMon{}
 	err := pkiMon.Init(vaultcli.Client, viper.GetBool("collect_ca"), viper.GetBool("collect_certs"))
 	if err != nil {
-		slog.Error("PKIMon initialization failed", "error", err)
+		logger.SlogFatal("PKIMon initialization failed", "error", err)
 	}
 
 	pkiMon.Watch(viper.GetDuration("fetch_interval"))

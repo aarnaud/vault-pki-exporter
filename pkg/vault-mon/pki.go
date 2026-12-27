@@ -2,11 +2,13 @@ package vaultmon
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -26,6 +28,7 @@ type PKI struct {
 	crls                map[string]*x509.RevocationList
 	crlRawSize          int
 	expiredCertsCounter int
+	expiredCerts        map[[sha256.Size]byte]struct{}
 	vault               *vaultapi.Client
 	certsmux            sync.Mutex
 	crlmux              sync.Mutex
@@ -52,6 +55,7 @@ var loadCasDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 	Help:    "Duration of loadCas execution",
 	Buckets: prometheus.ExponentialBuckets(1, 3, 10),
 })
+
 var loadCertsLimitDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 	Name:    "x509_load_certs_request_limit_gated_duration_seconds",
 	Help:    "Duration of time spent throttled waiting to contact Vault during loadCerts execution",
@@ -61,7 +65,7 @@ var loadCertsLimitDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 // Init makes a new Vault client
 func (mon *PKIMon) Init(vault *vaultapi.Client, collectCa bool, collectCert bool) error {
 	if !collectCa && !collectCert {
-		return errors.New("No collector enabled.")
+		return errors.New("no collector enabled, set at least one of collect-ca or collect-certs")
 	}
 	mon.vault = vault
 	mon.pkis = make(map[string]*PKI)
@@ -101,36 +105,7 @@ func (mon *PKIMon) Watch(interval time.Duration) {
 
 	go func() {
 		for {
-			slog.Info("Refresh PKI list")
-			err := mon.loadPKI()
-			if err != nil {
-				slog.Error("Error loading PKI", "error", err)
-			}
-			for _, pki := range mon.pkis {
-				pki.clearCerts()
-				if mon.CollectCa || mon.CollectCert {
-					err = pki.loadCrl()
-					if err != nil {
-						slog.Error("Error loading CRL", "pki", pki.path, "error", err)
-					}
-				}
-				if mon.CollectCa {
-					slog.Info("Refresh PKI CA certificate", "pki", pki.path)
-					err = pki.loadCas()
-					if err != nil {
-						slog.Error("Error loading CA", "pki", pki.path, "error", err)
-					}
-				}
-				if mon.CollectCert {
-					slog.Info("Refresh PKI certificate", "pki", pki.path)
-
-					err := pki.loadCerts()
-					if err != nil {
-						slog.Error("Error loading certs", "pki", pki.path, "error", err)
-					}
-				}
-
-			}
+			mon.refresh()
 			mon.Loaded = true
 			slog.Info("Sleeping after refreshing PKI certs", "interval", interval)
 			time.Sleep(interval)
@@ -138,11 +113,44 @@ func (mon *PKIMon) Watch(interval time.Duration) {
 	}()
 }
 
-// GetPKIs returns PKI engines
+// refresh reloads the PKI list, then the CRLs and certificates of each PKI
+func (mon *PKIMon) refresh() {
+	slog.Info("Refresh PKI list")
+	err := mon.loadPKI()
+	if err != nil {
+		slog.Error("Error loading PKI", "error", err)
+	}
+	for _, pki := range mon.pkis {
+		pki.clearCerts()
+
+		err := pki.loadCrl()
+		if err != nil {
+			slog.Error("Error loading CRL", "pki", pki.path, "error", err)
+		}
+
+		if mon.CollectCa {
+			slog.Info("Refresh PKI CA certificate", "pki", pki.path)
+			err := pki.loadCas()
+			if err != nil {
+				slog.Error("Error loading CA", "pki", pki.path, "error", err)
+			}
+		}
+
+		if mon.CollectCert {
+			slog.Info("Refresh PKI certificate", "pki", pki.path)
+			err := pki.loadCerts()
+			if err != nil {
+				slog.Error("Error loading certs", "pki", pki.path, "error", err)
+			}
+		}
+	}
+}
+
+// GetPKIs returns a copy of the PKI engines map, safe to iterate during a refresh
 func (mon *PKIMon) GetPKIs() map[string]*PKI {
 	mon.mux.Lock()
 	defer mon.mux.Unlock()
-	return mon.pkis
+	return maps.Clone(mon.pkis)
 }
 
 func (pki *PKI) getRevokedCertsMap() map[string]struct{} {
@@ -166,7 +174,7 @@ func (pki *PKI) loadCas() error {
 	defer pki.certsmux.Unlock()
 	issuers, err := pki.listIssuers()
 	if err != nil {
-		return nil
+		return err
 	}
 	if pki.certs == nil {
 		pki.certs = make(map[string]map[string]*x509.Certificate)
@@ -185,6 +193,7 @@ func (pki *PKI) loadCas() error {
 		cert, err := pki.loadCertFromVault(fmt.Sprintf("/%s/issuer/%s/json", pki.path, issuerRef))
 		if err != nil {
 			slog.Error("Failed to load CA certificate", "pki", pki.path, "issuer", issuerRef, "error", err)
+			continue
 		}
 
 		commonName := cert.Subject.CommonName
@@ -192,8 +201,6 @@ func (pki *PKI) loadCas() error {
 		if len(cert.Subject.OrganizationalUnit) > 0 {
 			orgUnit = cert.Subject.OrganizationalUnit[0]
 		}
-		// I don't think we need locking here as we run in a single routine
-		// pki.casmux.Lock()
 		pki.storeCert(cert, revokedCerts, commonName, orgUnit)
 
 		slog.Debug("Successfully loaded CA cert", "pki", pki.path, "issuer", issuerRef)
@@ -237,20 +244,17 @@ func (pki *PKI) loadCertFromVault(path string) (*x509.Certificate, error) {
 	secretCert := vault.SecretCertificate{}
 	err = mapstructure.Decode(secret.Data, &secretCert)
 	if err != nil {
-		slog.Error("Failed to decode secret", "pki", pki.path, "path", path, "error", err)
-		return nil, fmt.Errorf("Cert data missing or invalid for %s at %s", pki.path, path)
+		return nil, fmt.Errorf("failed to decode certificate secret at %s: %w", path, err)
 	}
 
 	block, _ := pem.Decode([]byte(secretCert.Certificate))
 	if block == nil {
-		slog.Error("Failed to decode PEM block", "pki", pki.path, "path", path)
-		return nil, fmt.Errorf("CA cert data missing or invalid for %s at %s", pki.path, path)
+		return nil, fmt.Errorf("certificate PEM missing or invalid at %s", path)
 	}
 
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		slog.Error("Failed to load certificate", "pki", pki.path, "path", path, "error", err)
-		return nil, fmt.Errorf("Failed to load certificate for %s at %s", pki.path, path)
+		return nil, fmt.Errorf("failed to parse certificate at %s: %w", path, err)
 	}
 
 	return cert, nil
@@ -366,7 +370,9 @@ func (pki *PKI) storeCert(cert *x509.Certificate, revokedCerts map[string]struct
 	}
 
 	if cert.NotAfter.Before(time.Now()) {
-		pki.expiredCertsCounter++
+		// a CA can be loaded both as an issuer and as a certificate, count it once
+		pki.expiredCerts[sha256.Sum256(cert.Raw)] = struct{}{}
+		pki.expiredCertsCounter = len(pki.expiredCerts)
 		slog.Debug("Cert rejected as it is expired", "pki", pki.path, "serial", cert.SerialNumber.String(), "common_name", cert.Subject.CommonName, "organizational_unit", cert.Subject.OrganizationalUnit)
 		// we still want metrics if a cert is expired so don't return
 	}
@@ -399,9 +405,6 @@ func (pki *PKI) loadCerts() error {
 	if err != nil {
 		return err
 	}
-
-	// reset expired certs to avoid counter creep
-	pki.expiredCertsCounter = 0
 
 	// determine batch size dynamically based on the length of serialsList.Keys
 	batchSizePercentage := viper.GetFloat64("batch_size_percent")
@@ -483,19 +486,26 @@ func (pki *PKI) loadCerts() error {
 func (pki *PKI) clearCerts() {
 	pki.certsmux.Lock()
 	pki.certs = make(map[string]map[string]*x509.Certificate)
+	// reset expired certs to avoid counter creep
+	pki.expiredCerts = make(map[[sha256.Size]byte]struct{})
+	pki.expiredCertsCounter = 0
 	pki.certsmux.Unlock()
 }
 
-// GetCRLs is a thread safe way to return all CRLs used by various PKI engines
+// GetCRLs returns a copy of the CRLs map, safe to iterate during a refresh
 func (pki *PKI) GetCRLs() map[string]*x509.RevocationList {
 	pki.crlmux.Lock()
 	defer pki.crlmux.Unlock()
-	return pki.crls
+	return maps.Clone(pki.crls)
 }
 
-// GetCerts is a thread safe way to return all certs used by various PKI engines
+// GetCerts returns a copy of the certificates map, safe to iterate during a refresh
 func (pki *PKI) GetCerts() map[string]map[string]*x509.Certificate {
 	pki.certsmux.Lock()
 	defer pki.certsmux.Unlock()
-	return pki.certs
+	certs := make(map[string]map[string]*x509.Certificate, len(pki.certs))
+	for commonName, orgUnits := range pki.certs {
+		certs[commonName] = maps.Clone(orgUnits)
+	}
+	return certs
 }

@@ -112,7 +112,8 @@ func PromWatchCerts(pkimon *PKIMon, interval time.Duration) {
 					}
 				}
 
-				for _, orgUnits := range pki.GetCerts() {
+				certs := pki.GetCerts()
+				for _, orgUnits := range certs {
 					for _, cert := range orgUnits {
 
 						certlabels := getLabelValues(pkiname, cert)
@@ -124,16 +125,16 @@ func PromWatchCerts(pkimon *PKIMon, interval time.Duration) {
 
 						slog.Debug("Updated certificate metrics", "pki", pkiname, "serial", cert.SerialNumber, "common_name", cert.Subject.CommonName, "organizational_unit", cert.Subject.OrganizationalUnit)
 					}
-					certcount.WithLabelValues(pkiname).Set(float64(len(pki.certs)))
+					certcount.WithLabelValues(pkiname).Set(float64(len(certs)))
 					expiredCertCount.WithLabelValues(pkiname).Set(float64(pki.expiredCertsCounter))
 
 				}
 				duration := time.Since(startTime).Seconds()
 				promWatchCertsDuration.Observe(duration)
-				slog.Info("PKI Prometheus metrics updated", "pki", pkiname, "total_certs", len(pki.certs), "expired_certs", pki.expiredCertsCounter, "duration_seconds", duration, "interval", interval)
+				slog.Info("PKI Prometheus metrics updated", "pki", pkiname, "total_certs", len(certs), "expired_certs", pki.expiredCertsCounter, "duration_seconds", duration)
 			}
 			duration := time.Since(startTime).Seconds()
-			slog.Info("PKI Prometheus metrics have all been updated, sleeping", "duration_seconds", duration)
+			slog.Info("PKI Prometheus metrics have all been updated, sleeping", "duration_seconds", duration, "interval", interval)
 			time.Sleep(interval)
 		}
 	}()
@@ -157,7 +158,7 @@ func PromStartExporter(port int) {
 	slog.Info("Starting Prometheus exporter", "port", port)
 	http.HandleFunc("/healthz",
 		func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, "OK")
+			_, _ = fmt.Fprint(w, "OK")
 		},
 	)
 	http.Handle("/metrics", promhttp.Handler())
