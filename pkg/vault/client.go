@@ -176,7 +176,6 @@ func watchRenewerVault(renewer *vaultapi.Renewer) {
 				if renewal.Secret.LeaseDuration < 10 && renewal.Secret.LeaseDuration != 0 {
 					logger.SlogFatal("[vault] Not renewable anymore", flag)
 					renewer.Stop()
-					break
 				}
 			}
 		}
