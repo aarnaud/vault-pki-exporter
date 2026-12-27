@@ -235,9 +235,9 @@ func (vault *ClientWrapper) authApprole() {
 	}
 	am, err := approle.NewAppRoleAuth(os.Getenv("VAULT_ROLE_ID"), &approle.SecretID{FromEnv: "VAULT_SECRET_ID"}, approle.WithMountPath(mount))
 	if err != nil {
-		logger.SlogFatal("Failed to create approle auth method", err)
+		logger.SlogFatal("Failed to create approle auth method", "error", err)
 	}
 	if _, err := vault.Client.Auth().Login(context.Background(), am); err != nil {
-		logger.SlogFatal("Failed to auth with approle", err)
+		logger.SlogFatal("Failed to auth with approle", "error", err)
 	}
 }

@@ -6,7 +6,13 @@ vars:
   vaultToken: "thisisatokenvalue"
   exporterURLCerts: "http://127.0.0.1:9333/metrics"
   exporterURLCas: "http://127.0.0.1:9334/metrics"
+  exporterURLBoth: "http://127.0.0.1:9335/metrics"
+  exporterURLHealth: "http://127.0.0.1:9333/healthz"
 testcases:
+  - name: unit tests
+    steps:
+      - type: exec
+        script: go test ./...
   - name: docker compose up
     steps:
       - type: exec
@@ -353,6 +359,32 @@ testcases:
           - result.body ShouldContainSubstring x509_cert_startdate{common_name="Second CA",country="CA",locality="Montreal",organization="example2",organizational_unit="VPN",province="QC"
           - result.body ShouldNotContainSubstring common_name="*.first-ca.example.com"
           - result.body ShouldNotContainSubstring common_name="*.second-ca.example.com"
+          - result.body ShouldNotContainSubstring common_name="www.duplicate-ou-cert.my-website.com"
+          # CRLs are collected in every mode
+          - result.body ShouldContainSubstring x509_crl_length{issuer="my-website.com",source="pki/"} 1
+
+  - name: testMetricsBoth
+    steps:
+      - name: validateMetricsBoth
+        type: http
+        method: GET
+        url: {{.exporterURLBoth}}
+        assertions:
+          - result.statuscode ShouldEqual 200
+          - result.body ShouldContainSubstring common_name="First CA"
+          - result.body ShouldContainSubstring common_name="Second CA"
+          - result.body ShouldContainSubstring common_name="first.first-ca.example.com"
+          - result.body ShouldContainSubstring common_name="first.second-ca.example.com"
+          - result.body ShouldNotContainSubstring common_name="revokeme.first-ca.example.com"
+
+  - name: healthCheck
+    steps:
+      - type: http
+        method: GET
+        url: {{.exporterURLHealth}}
+        assertions:
+          - result.statuscode ShouldEqual 200
+          - result.body ShouldEqual OK
 
   - name: generateCertAgainGetMetricsThenRevoke
     steps:
@@ -416,6 +448,7 @@ testcases:
         assertions:
           - result.statuscode ShouldEqual 200
           - result.body ShouldNotContainSubstring common_name="revokeme2.first-ca.example.com"
+
   - name: docker compose down
     steps:
       - type: exec
