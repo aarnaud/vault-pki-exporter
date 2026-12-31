@@ -40,9 +40,7 @@ func InfluxWatchCerts(pkimon *PKIMon, interval time.Duration, loop bool) {
 func influxProcessData(pkimon *PKIMon) {
 	for pkiname, pki := range pkimon.GetPKIs() {
 		for _, crl := range pki.GetCRLs() {
-			if crl != nil {
-				printCrlInfluxPoint(pkiname, crl)
-			}
+			printCrlInfluxPoint(pkiname, crl.RevocationList)
 		}
 		for _, orgUnits := range pki.GetCerts() {
 			for _, cert := range orgUnits {

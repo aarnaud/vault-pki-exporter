@@ -79,40 +79,38 @@ func PromWatchCerts(pkimon *PKIMon, interval time.Duration) {
 				slog.Info("Processing PKI", "pki", pkiname)
 
 				for _, crl := range pki.GetCRLs() {
-					if crl != nil {
-						issuer := crl.Issuer.CommonName
+					issuer := crl.Issuer.CommonName
 
-						crlExpiry.WithLabelValues(pkiname, issuer).Set(float64(crl.NextUpdate.Sub(now).Seconds()))
-						crlNextupdate.WithLabelValues(pkiname, issuer).Set(float64(crl.NextUpdate.Unix()))
-						crlLength.WithLabelValues(pkiname, issuer).Set(float64(len(crl.RevokedCertificateEntries)))
-						crlByteSize.WithLabelValues(pkiname, issuer).Set(float64(pki.crlRawSize))
+					crlExpiry.WithLabelValues(pkiname, issuer).Set(float64(crl.NextUpdate.Sub(now).Seconds()))
+					crlNextupdate.WithLabelValues(pkiname, issuer).Set(float64(crl.NextUpdate.Unix()))
+					crlLength.WithLabelValues(pkiname, issuer).Set(float64(len(crl.RevokedCertificateEntries)))
+					crlByteSize.WithLabelValues(pkiname, issuer).Set(float64(crl.RawSize))
 
-						slog.Debug("Updated CRL metrics", "pki", pkiname, "issuer", issuer, "next_update", crl.NextUpdate)
+					slog.Debug("Updated CRL metrics", "pki", pkiname, "issuer", issuer, "next_update", crl.NextUpdate)
 
-						// gather revoked certs from the CRL so we can exclude their metrics later
-						for _, revokedCert := range crl.RevokedCertificateEntries {
+					// gather revoked certs from the CRL so we can exclude their metrics later
+					for _, revokedCert := range crl.RevokedCertificateEntries {
 
-							// loadCerts() also excludes revoked certs from the cert map
-							// but this goes an extra step and deletes certificate metrics on every Prometheus refresh interval instead
-							// must not compare to GetCerts() map but just from each CRL load
-							revokedCerts[revokedCert.SerialNumber.String()] = struct{}{}
+						// loadCerts() also excludes revoked certs from the cert map
+						// but this goes an extra step and deletes certificate metrics on every Prometheus refresh interval instead
+						// must not compare to GetCerts() map but just from each CRL load
+						revokedCerts[revokedCert.SerialNumber.String()] = struct{}{}
 
-							// Only know serial number natively from revokedCert object
-							labels := prometheus.Labels{
-								"serial": strings.ReplaceAll(fmt.Sprintf("% x", revokedCert.SerialNumber.Bytes()), " ", "-"),
-							}
-
-							expiry.DeletePartialMatch(labels)
-							age.DeletePartialMatch(labels)
-							startdate.DeletePartialMatch(labels)
-							enddate.DeletePartialMatch(labels)
-
-							slog.Debug("Cleared metrics for revoked certificate", "pki", pkiname, "serial", revokedCert.SerialNumber.String())
+						// Only know serial number natively from revokedCert object
+						labels := prometheus.Labels{
+							"serial": strings.ReplaceAll(fmt.Sprintf("% x", revokedCert.SerialNumber.Bytes()), " ", "-"),
 						}
+
+						expiry.DeletePartialMatch(labels)
+						age.DeletePartialMatch(labels)
+						startdate.DeletePartialMatch(labels)
+						enddate.DeletePartialMatch(labels)
+
+						slog.Debug("Cleared metrics for revoked certificate", "pki", pkiname, "serial", revokedCert.SerialNumber.String())
 					}
 				}
 
-				certs := pki.GetCerts()
+				certs, expiredCerts := pki.snapshotCerts()
 				for _, orgUnits := range certs {
 					for _, cert := range orgUnits {
 
@@ -126,12 +124,12 @@ func PromWatchCerts(pkimon *PKIMon, interval time.Duration) {
 						slog.Debug("Updated certificate metrics", "pki", pkiname, "serial", cert.SerialNumber, "common_name", cert.Subject.CommonName, "organizational_unit", cert.Subject.OrganizationalUnit)
 					}
 					certcount.WithLabelValues(pkiname).Set(float64(len(certs)))
-					expiredCertCount.WithLabelValues(pkiname).Set(float64(pki.expiredCertsCounter))
+					expiredCertCount.WithLabelValues(pkiname).Set(float64(expiredCerts))
 
 				}
 				duration := time.Since(startTime).Seconds()
 				promWatchCertsDuration.Observe(duration)
-				slog.Info("PKI Prometheus metrics updated", "pki", pkiname, "total_certs", len(certs), "expired_certs", pki.expiredCertsCounter, "duration_seconds", duration)
+				slog.Info("PKI Prometheus metrics updated", "pki", pkiname, "total_certs", len(certs), "expired_certs", expiredCerts, "duration_seconds", duration)
 			}
 			duration := time.Since(startTime).Seconds()
 			slog.Info("PKI Prometheus metrics have all been updated, sleeping", "duration_seconds", duration, "interval", interval)

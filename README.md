@@ -48,7 +48,7 @@ Flags:
       --prometheus                  Enable prometheus exporter, default if nothing else
       --refresh-interval duration   How many sec between metrics update (default 1m0s)
       --request-limit float         Token-bucket limiter for number of requests per second to Vault when fetching certs (0 = disabled)
-      --request-limit-burst int     Token-bucket burst limit for number of requests per second to Vault when fetching certs (0 = match 'request-limit' value)
+      --request-limit-burst int     Token-bucket burst limit for number of requests per second to Vault when fetching certs (0 = match 'request-limit' value, at least 1)
   -v, --verbose                     Enable verbose
 
 Use "[command] --help" for more information about a command.
@@ -99,6 +99,8 @@ Your batch size is probably too high.
 ## Rate Limiting
 
 Rate limiting flags are also added for large Vault installations. These rate limits apply to all batches with a global, shared limit between batches. This is to prevent overloading Vault with many API calls. You may want to set your `--request-limit-burst` roughly equal to `--request-limit` so the token bucket will begin with as many tokens as your limit uses. This is measured in Vault API calls per second.
+
+`--request-limit` accepts fractions, for example `0.5` for one call every two seconds. Negative values are rejected at startup.
 
 ## Certificate Selection
 

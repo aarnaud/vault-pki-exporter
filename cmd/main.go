@@ -85,7 +85,7 @@ func init() {
 		logger.SlogFatal("Could not bind request-limit flag", "error", err)
 	}
 
-	flags.Int("request-limit-burst", 0, "Token-bucket burst limit for number of requests per second to Vault when fetching certs (0 = match 'request-limit' value)")
+	flags.Int("request-limit-burst", 0, "Token-bucket burst limit for number of requests per second to Vault when fetching certs (0 = match 'request-limit' value, at least 1)")
 	if err := viper.BindPFlag("request_limit_burst", flags.Lookup("request-limit-burst")); err != nil {
 		logger.SlogFatal("Could not bind request-limit-burst flag", "error", err)
 	}

@@ -8,6 +8,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"maps"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +20,9 @@ import (
 	"time"
 
 	vaultapi "github.com/hashicorp/vault/api"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/viper"
+	"golang.org/x/time/rate"
 )
 
 const testMount = "pki/"
@@ -345,4 +349,125 @@ func TestReadersCanIterateDuringRefresh(t *testing.T) {
 	}
 	close(stop)
 	reader.Wait()
+}
+
+func TestFractionalRequestLimitLoadsCerts(t *testing.T) {
+	ca := newTestCA(t, "ca", 1, time.Now().Add(time.Hour))
+	fake := &fakeVault{
+		issuers: map[string]testIssuer{"ca": {cert: ca.pem, crl: ca.crl()}},
+		certs:   map[string]string{"10": ca.issue("leaf", 10)},
+	}
+	mon := newTestMon(t, fake, false, true)
+	viper.Set("request_limit", 0.5)
+	viper.Set("request_limit_burst", 0)
+	refresh(t, mon)
+	assertCommonNames(t, mon, "leaf")
+}
+
+func TestNewRequestLimiter(t *testing.T) {
+	for _, tc := range []struct {
+		limit     float64
+		burst     int
+		wantLimit rate.Limit
+		wantBurst int
+	}{
+		{0, 0, rate.Inf, 0},
+		{0.5, 0, 0.5, 1},
+		{0.5, 3, 0.5, 3},
+		{1, 0, 1, 1},
+		{20.9, 0, 20.9, 20},
+		{20, 5, 20, 5},
+		{1e300, 0, 1e300, math.MaxInt32},
+	} {
+		limiter, err := newRequestLimiter(tc.limit, tc.burst)
+		if err != nil {
+			t.Errorf("limit %v, burst %d: %v", tc.limit, tc.burst, err)
+			continue
+		}
+		if limiter.Limit() != tc.wantLimit || limiter.Burst() != tc.wantBurst {
+			t.Errorf("limit %v, burst %d: got %v, %d, want %v, %d", tc.limit, tc.burst,
+				limiter.Limit(), limiter.Burst(), tc.wantLimit, tc.wantBurst)
+		}
+		if !limiter.Allow() {
+			t.Errorf("limit %v, burst %d: first request is rejected", tc.limit, tc.burst)
+		}
+	}
+}
+
+func TestInitRejectsInvalidRequestLimits(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	for _, tc := range []struct {
+		limit float64
+		burst int
+	}{{-1, 0}, {-0.5, 10}, {math.NaN(), 0}, {10, -1}, {0, -1}} {
+		viper.Set("request_limit", tc.limit)
+		viper.Set("request_limit_burst", tc.burst)
+		if err := (&PKIMon{}).Init(nil, false, true); err == nil {
+			t.Errorf("limit %v, burst %d: expected an error", tc.limit, tc.burst)
+		}
+	}
+}
+
+// crlByteSizes returns the x509_crl_byte_size metric by issuer
+func crlByteSizes(t *testing.T, registry *prometheus.Registry) map[string]int {
+	t.Helper()
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := map[string]int{}
+	for _, family := range families {
+		if family.GetName() != "x509_crl_byte_size" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "issuer" {
+					sizes[label.GetValue()] = int(metric.GetGauge().GetValue())
+				}
+			}
+		}
+	}
+	return sizes
+}
+
+// Run with -race, this also checks that metrics can be updated during a refresh
+func TestCrlByteSizeIsPerIssuer(t *testing.T) {
+	valid := time.Now().Add(time.Hour)
+	small, large := newTestCA(t, "small", 1, valid), newTestCA(t, "large", 2, valid)
+	smallCrl, largeCrl := small.crl(), large.crl(10, 11, 12, 13, 14)
+	fake := &fakeVault{
+		issuers: map[string]testIssuer{
+			"small": {cert: small.pem, crl: smallCrl},
+			"large": {cert: large.pem, crl: largeCrl},
+		},
+		certs: map[string]string{
+			"20": small.issue("leaf", 20),
+			"1":  newTestCA(t, "expired", 3, time.Now().Add(-time.Hour)).pem,
+		},
+	}
+	mon := newTestMon(t, fake, false, true)
+	refresh(t, mon)
+
+	registry := prometheus.NewRegistry()
+	defaultRegisterer := prometheus.DefaultRegisterer
+	prometheus.DefaultRegisterer = registry
+	t.Cleanup(func() { prometheus.DefaultRegisterer = defaultRegisterer })
+	PromWatchCerts(mon, 5*time.Millisecond)
+
+	want := map[string]int{"small": len(smallCrl), "large": len(largeCrl)}
+	var got map[string]int
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if got = crlByteSizes(t, registry); len(got) == len(want) {
+			break
+		}
+	}
+	for range 20 {
+		refresh(t, mon)
+		time.Sleep(5 * time.Millisecond)
+		got = crlByteSizes(t, registry)
+		if !maps.Equal(got, want) {
+			t.Fatalf("x509_crl_byte_size = %v, want %v", got, want)
+		}
+	}
 }

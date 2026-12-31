@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"sync"
 	"time"
 
@@ -21,12 +22,17 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// CRL is a parsed revocation list along with the size of the PEM stored in Vault
+type CRL struct {
+	*x509.RevocationList
+	RawSize int
+}
+
 // PKI has details about the Vault PKI Secrets Engine
 type PKI struct {
 	path                string
 	certs               map[string]map[string]*x509.Certificate
-	crls                map[string]*x509.RevocationList
-	crlRawSize          int
+	crls                map[string]CRL
 	expiredCertsCounter int
 	expiredCerts        map[[sha256.Size]byte]struct{}
 	vault               *vaultapi.Client
@@ -67,11 +73,33 @@ func (mon *PKIMon) Init(vault *vaultapi.Client, collectCa bool, collectCert bool
 	if !collectCa && !collectCert {
 		return errors.New("no collector enabled, set at least one of collect-ca or collect-certs")
 	}
+	// fail at startup rather than on each refresh
+	if _, err := newRequestLimiter(viper.GetFloat64("request_limit"), viper.GetInt("request_limit_burst")); err != nil {
+		return err
+	}
 	mon.vault = vault
 	mon.pkis = make(map[string]*PKI)
 	mon.CollectCa = collectCa
 	mon.CollectCert = collectCert
 	return nil
+}
+
+// newRequestLimiter limits the requests per second sent to Vault, a limit of 0 disables it.
+// A burst of 0 matches the limit, with a minimum of 1 because a limiter without burst rejects every request.
+func newRequestLimiter(limit float64, burst int) (*rate.Limiter, error) {
+	if math.IsNaN(limit) || limit < 0 {
+		return nil, fmt.Errorf("invalid request-limit %v, it must be 0 or more", limit)
+	}
+	if burst < 0 {
+		return nil, fmt.Errorf("invalid request-limit-burst %d, it must be 0 or more", burst)
+	}
+	if limit == 0 {
+		return rate.NewLimiter(rate.Inf, burst), nil
+	}
+	if burst == 0 {
+		burst = max(1, int(min(limit, math.MaxInt32)))
+	}
+	return rate.NewLimiter(rate.Limit(limit), burst), nil
 }
 
 func (mon *PKIMon) loadPKI() error {
@@ -271,7 +299,7 @@ func (pki *PKI) loadCrl() error {
 	}
 
 	if pki.crls == nil {
-		pki.crls = make(map[string]*x509.RevocationList)
+		pki.crls = make(map[string]CRL)
 		slog.Warn("Initialized an empty certs list", "pki", pki.path)
 	}
 
@@ -279,8 +307,6 @@ func (pki *PKI) loadCrl() error {
 		crl, err := pki.loadCrlForIssuer(issuerRef)
 		if err != nil {
 			slog.Error("Failed to load CRL", "pki", pki.path, "issuer", issuerRef, "error", err)
-		} else if crl == nil {
-			slog.Error("CRL cannot be loaded", "pki", pki.path, "issuer", issuerRef)
 		} else {
 			pki.crls[issuerRef] = crl
 		}
@@ -319,36 +345,34 @@ func (pki *PKI) listIssuers() ([]string, error) {
 	return issuers, nil
 }
 
-func (pki *PKI) loadCrlForIssuer(issuerRef string) (*x509.RevocationList, error) {
+func (pki *PKI) loadCrlForIssuer(issuerRef string) (CRL, error) {
 	secret, err := pki.vault.Logical().Read(fmt.Sprintf("/%s/issuer/%s/crl", pki.path, issuerRef))
 	if err != nil {
-		return nil, fmt.Errorf("error finding CRL at /%s/issuer/%s/crl: %w", pki.path, issuerRef, err)
+		return CRL{}, fmt.Errorf("error finding CRL at /%s/issuer/%s/crl: %w", pki.path, issuerRef, err)
 	}
 
 	if secret == nil {
-		return nil, fmt.Errorf("no secret found for issuer %s", issuerRef)
+		return CRL{}, fmt.Errorf("no secret found for issuer %s", issuerRef)
 	}
 
 	crlData, ok := secret.Data["crl"].(string)
 	if !ok || crlData == "" {
-		return nil, fmt.Errorf("CRL data missing or invalid for issuer %s", issuerRef)
+		return CRL{}, fmt.Errorf("CRL data missing or invalid for issuer %s", issuerRef)
 	}
 
 	block, _ := pem.Decode([]byte(crlData))
 	if block == nil {
-		return nil, fmt.Errorf("failed to parse PEM block for issuer %s", issuerRef)
+		return CRL{}, fmt.Errorf("failed to parse PEM block for issuer %s", issuerRef)
 	}
-
-	pki.crlRawSize = len([]byte(crlData))
 
 	crl, err := x509.ParseRevocationList(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing CRL for issuer %s: %w", issuerRef, err)
+		return CRL{}, fmt.Errorf("error parsing CRL for issuer %s: %w", issuerRef, err)
 	}
 
 	slog.Debug("Successfully loaded CRL", "pki", pki.path, "issuer", issuerRef)
 
-	return crl, nil
+	return CRL{RevocationList: crl, RawSize: len(crlData)}, nil
 }
 
 func (pki *PKI) storeCert(cert *x509.Certificate, revokedCerts map[string]struct{}, commonName string, orgUnit string) {
@@ -415,21 +439,10 @@ func (pki *PKI) loadCerts() error {
 		batchSize = 1
 	}
 
-	requestLimit := rate.Limit(viper.GetFloat64("request_limit"))
-	requestLimitBurst := viper.GetInt("request_limit_burst")
-
-	// Special value for limiter that allows all events
-	if requestLimit == 0 {
-		requestLimit = rate.Inf
+	limiter, err := newRequestLimiter(viper.GetFloat64("request_limit"), viper.GetInt("request_limit_burst"))
+	if err != nil {
+		return err
 	}
-
-	// If non-default value for requestLimit, but default requestLimitBurst,
-	// set requestLimitBurst to requestLimit
-	if requestLimit != rate.Inf && requestLimitBurst == 0 {
-		requestLimitBurst = int(requestLimit)
-	}
-
-	limiter := rate.NewLimiter(requestLimit, requestLimitBurst)
 
 	// gather CRLs to determine revoked certs
 	revokedCerts := pki.getRevokedCertsMap()
@@ -493,7 +506,7 @@ func (pki *PKI) clearCerts() {
 }
 
 // GetCRLs returns a copy of the CRLs map, safe to iterate during a refresh
-func (pki *PKI) GetCRLs() map[string]*x509.RevocationList {
+func (pki *PKI) GetCRLs() map[string]CRL {
 	pki.crlmux.Lock()
 	defer pki.crlmux.Unlock()
 	return maps.Clone(pki.crls)
@@ -501,11 +514,17 @@ func (pki *PKI) GetCRLs() map[string]*x509.RevocationList {
 
 // GetCerts returns a copy of the certificates map, safe to iterate during a refresh
 func (pki *PKI) GetCerts() map[string]map[string]*x509.Certificate {
+	certs, _ := pki.snapshotCerts()
+	return certs
+}
+
+// snapshotCerts returns a copy of the certificates map and the matching count of expired certificates
+func (pki *PKI) snapshotCerts() (map[string]map[string]*x509.Certificate, int) {
 	pki.certsmux.Lock()
 	defer pki.certsmux.Unlock()
 	certs := make(map[string]map[string]*x509.Certificate, len(pki.certs))
 	for commonName, orgUnits := range pki.certs {
 		certs[commonName] = maps.Clone(orgUnits)
 	}
-	return certs
+	return certs, pki.expiredCertsCounter
 }
